@@ -527,8 +527,17 @@ function analyze(liq, rows) {
 
 function buildMacro(liq, r) {
   const dp = decimals(liq.tickSize), c = liq.contract;
-  const times = r.fills.map(f => fmtCT(f.ts)).join(" & ");
-  const prices = r.fills.map(f => f.price.toFixed(dp)).join(" & ");
+  const groups = new Map();   // partial fills sharing a timestamp -> one time, quantity-weighted average price
+  for (const f of r.fills) {
+    const k = fmtCT(f.ts), g = groups.get(k) || { q: 0, v: 0 };
+    g.q += f.qty; g.v += f.qty * f.price; groups.set(k, g);
+  }
+  const times = [...groups.keys()].join(" & ");
+  // One entry time and the fills add up to the liquidated position: use the record's own average price
+  const fillQty = r.fills.reduce((s, f) => s + f.qty, 0);
+  const useRecordAvg = groups.size === 1 && liq.liquidatedNetPrice != null && fillQty === Math.abs(liq.liquidatedNetPos);
+  const prices = useRecordAvg ? liq.liquidatedNetPrice.toFixed(dp)
+    : [...groups.values()].map(g => (g.v / g.q).toFixed(dp)).join(" & ");
   return `Following up on your recent ticket regarding the issue, we have reviewed it and are here to assist you further.\n\n` +
     `We noticed you were trading ${c}. Kindly note that this contract is currently illiquid; the details are listed on the CME website. ` +
     `Due to low volume or orders, it causes inefficiency in market execution or bad fills. This is what caused the liquidation. ` +
