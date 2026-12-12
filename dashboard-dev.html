@@ -122,6 +122,7 @@ section.running{filter:blur(5px);opacity:.25;pointer-events:none}
     <div class="card" id="a-macroCard">
       <label for="a-macro">Macro <span class="note" id="a-macroFor" style="font-weight:400"></span>
         <select id="a-variant" class="hidden" style="margin-left:8px;font-weight:400">
+          <option value="locked">Locked limit (initial balance + $100)</option>
           <option value="detailed">Detailed (account went into profit first)</option>
           <option value="short">Short (losing from the start)</option></select></label>
       <div id="a-macro" class="macro"></div>
@@ -151,6 +152,7 @@ section.running{filter:blur(5px);opacity:.25;pointer-events:none}
     </div>
     <div class="card" id="f-macroCard">
       <label for="f-macro">Macro <select id="f-variant" style="margin-left:8px;font-weight:400">
+        <option value="locked">Locked limit (initial balance + $100)</option>
         <option value="detailed">Detailed (account went into profit first)</option>
         <option value="short">Short (losing from the start)</option></select></label>
       <div id="f-macro" class="macro"></div>
@@ -527,8 +529,17 @@ function analyze(liq, rows) {
 
 function buildMacro(liq, r) {
   const dp = decimals(liq.tickSize), c = liq.contract;
-  const times = r.fills.map(f => fmtCT(f.ts)).join(" & ");
-  const prices = r.fills.map(f => f.price.toFixed(dp)).join(" & ");
+  const groups = new Map();   // partial fills sharing a timestamp -> one time, quantity-weighted average price
+  for (const f of r.fills) {
+    const k = fmtCT(f.ts), g = groups.get(k) || { q: 0, v: 0 };
+    g.q += f.qty; g.v += f.qty * f.price; groups.set(k, g);
+  }
+  const times = [...groups.keys()].join(" & ");
+  // One entry time and the fills add up to the liquidated position: use the record's own average price
+  const fillQty = r.fills.reduce((s, f) => s + f.qty, 0);
+  const useRecordAvg = groups.size === 1 && liq.liquidatedNetPrice != null && fillQty === Math.abs(liq.liquidatedNetPos);
+  const prices = useRecordAvg ? liq.liquidatedNetPrice.toFixed(dp)
+    : [...groups.values()].map(g => (g.v / g.q).toFixed(dp)).join(" & ");
   return `Following up on your recent ticket regarding the issue, we have reviewed it and are here to assist you further.\n\n` +
     `We noticed you were trading ${c}. Kindly note that this contract is currently illiquid; the details are listed on the CME website. ` +
     `Due to low volume or orders, it causes inefficiency in market execution or bad fills. This is what caused the liquidation. ` +
@@ -862,9 +873,21 @@ const fmllHigh = (b, mll) => (!mll.error && mll.high != null) ? mll.high : null;
 // Detailed macro when the account had gone into profit (the limit trailed up from a new high); short one when the highest
 // balance is still the starting balance (losing from the start). Starting balance = trailingMaxDrawdownLimit (account size).
 const fmllInProfit = (b, mll) => { const h = fmllHigh(b, mll); return h != null && mll.threshold != null && h > mll.threshold; };
-const fmllDefaultVariant = (b, mll) => fmllInProfit(b, mll) ? "detailed" : "short";
+// A breach is floating-only when the account's closed balance stayed above the alert's own MLL level.
+// (mll.valid = highest - latest balance >= trailingMaxDrawdown is wrong once the level has locked at initial + $100.)
+const fmllFloatingOnly = (b, mll) => !!(b && b.floating && b.alert && b.alert.level != null && mll &&
+  (mll.error || mll.cash == null ? true : mll.cash > b.alert.level));
+// Level locked at initial balance + $100: no drawdown left to trail (limit 0), or the level sits below highest - limit
+const fmllLocked = (b, mll) => {
+  if (!mll || mll.error || !b.alert || b.alert.level == null || mll.limit == null) return false;
+  if (mll.limit === 0) return true;
+  const h = fmllHigh(b, mll);
+  return h != null && b.alert.level < h - mll.limit - 1;
+};
+const fmllDefaultVariant = (b, mll) => fmllLocked(b, mll) ? "locked" : fmllInProfit(b, mll) ? "detailed" : "short";
 
 function buildFmllMacro(b, mll, variant = fmllDefaultVariant(b, mll), ticket = "") {
+  if (variant === "locked") return buildFmllMacroLocked(b, mll, ticket);
   if (variant === "detailed") return buildFmllMacroDetailed(b, mll, ticket);
   const p = b.pos, side = p.liquidatedNetPos > 0 ? "Buy" : "Sell", ent = b.entries || [];
   const days = [...new Set(ent.map(f => fmtCT(f.ts).slice(0, 10)))];
@@ -931,6 +954,33 @@ function buildFmllMacroDetailed(b, mll, ticket = "") {
     `the account status is valid.`;
 }
 
+// Locked version: the MLL level no longer trails (locked at the initial balance + $100). Follows the reply the team sends
+// for these accounts: states the locked level, the balance before the trade, the entry time and the floating loss time.
+function buildFmllMacroLocked(b, mll, ticket = "") {
+  const p = b.pos, ent = b.entries || [], Side = p.liquidatedNetPos > 0 ? "Buy" : "Sell", qty = Math.abs(p.liquidatedNetPos);
+  const lvl = "$" + money(b.alert.level);
+  const prior = b.priorBalance == null ? "[balance before the trade]" : "$" + money(b.priorBalance);
+  const closed = { profit: " with a profit", smaller: " with a smaller realized loss" }[fmllClosed(b)] || "";
+  const uniq = [...new Set(ent.map(f => fmtCT(f.ts)))], multi = uniq.length > 1;
+  const joinAmp = a => a.length <= 1 ? (a[0] || "[trade time]") : a.slice(0, -1).join(", ") + " & " + a[a.length - 1];
+  const days = [...new Set(uniq.map(t => t.slice(0, 10)))];
+  const when = days.length === 1 ? `on ${days[0]} at ${joinAmp(uniq.map(t => t.slice(11)))}` : `at ${joinAmp(uniq)}`;
+  const trade = multi ? `${Side} trades for ${qty} contracts` : `a ${Side} trade for ${qty} contract${qty === 1 ? "" : "s"}`;
+  const lossAt = fmtCT(b.event.liq.timestamp).slice(11).replace(/^0/, "");
+  return ticketOpener(ticket) + `After a thorough investigation of your account and a review of the backend logs, we can confirm that the breach was ` +
+    `triggered by the unrealized floating PnL on your last ${Side} trade${multi ? "s" : ""} on ${p.contract}, rather than your final closed balance. ` +
+    `Our automated risk management system continuously monitors accounts based on live floating equity, meaning risk limits ` +
+    `apply while trades are active and fluctuating in the live market.\n\n` +
+    `Kindly note that the maximum loss limit locks at the initial balance + $100 (${lvl}). ` +
+    `Just prior to your ${Side.toLowerCase()} trade${multi ? "s" : ""} on ${p.contract}, your account balance was resting at ${prior}.\n\n` +
+    `The breach occurred when you placed ${trade} on ${p.contract} ${when} CT. While the position was open, the market moved ` +
+    `against you, and your unrealized floating PnL reached a loss of ($${money(b.alert.openPL)}) at ${lossAt} CT. This specific floating ` +
+    `drawdown caused your live equity to dip directly below your trailing max limit threshold of ${lvl}.\n\n` +
+    `Although the position was later closed${closed}, the hard breach had already mathematically occurred the exact millisecond your live ` +
+    `floating equity violated the risk parameters. Because the system correctly acted upon a valid live floating equity calculation, ` +
+    `the account status is valid.`;
+}
+
 // ================= Auto-detect =================
 // Works out the case category of every liquidation by reusing the three tabs' own checks unchanged
 // (lookupLiquidations + analyze = Illiquid tab, ntpCheck = Non-tradable tab, mllCheck = Trailing MLL tab),
@@ -944,15 +994,16 @@ function classify(e, mll, pending) {
     return { cat: "Non-tradable period", verdict: "MATCH", macro: "ntp", tab: "Non-tradable period", reasons: e.ntp.reasons };
   if (e.ill?.verdict === "ILLIQUID MATCH")
     return { cat: "Illiquid contract", verdict: "MATCH", macro: "illiquid", tab: "Illiquid contract", reasons: e.ill.reasons };
-  if (e.ill?.verdict === "REVIEW")
+  // An unsure illiquid check does not hide a floating-only breach (closed balance still above the MLL level)
+  if (e.ill?.verdict === "REVIEW" && !fmllFloatingOnly(e.fm, mll))
     return { cat: "Illiquid contract?", verdict: "REVIEW", macro: "illiquid", tab: "Illiquid contract", reasons: e.ill.reasons };
   if (e.illiquidCandidate && pending)
     return { cat: "Checking illiquid…", verdict: "PENDING", reasons: ["Checking contract volume and fills…"] };
   const extra = e.ill ? e.ill.reasons.map(r => "Illiquid check: " + r) : [];
   // mll may still be loading when classify is called during an intermediate pending update
   if (!mll) return { cat: "Checking…", verdict: "PENDING", reasons: ["Fetching account balance data…"] };
-  // Floating only when the final closed balance did NOT breach too; otherwise the regular Trailing MLL macro applies
-  if (e.fm?.floating && !mll.valid) {
+  // Floating only when the closed balance stayed above the alert's MLL level; otherwise the regular Trailing MLL macro applies
+  if (fmllFloatingOnly(e.fm, mll)) {
     const a = e.fm.alert, sp = e.fm.spike ? spikeNote(e.fm) : null, doubt = e.fm.spike && !e.fm.spikeConfirmed;
     return { cat: doubt ? "Floating MLL? (price spike)" : "Floating MLL", verdict: doubt ? "REVIEW" : "MATCH", macro: "fmll", tab: "Floating MLL", reasons: [
       ...(sp ? [sp] : []),
@@ -968,7 +1019,7 @@ function classify(e, mll, pending) {
       : { cat: "Trailing MLL", verdict: "REVIEW", tab: "Trailing MLL", reasons: [...r, "The difference is below the limit with today's balances: check manually.", ...extra] };
   }
   if (e.ntp.verdict === "REVIEW") return { cat: "Non-tradable period?", verdict: "REVIEW", tab: "Non-tradable period", reasons: [...e.ntp.reasons, ...extra] };
-  if (e.closesBreach?.floating && !mll.valid)
+  if (fmllFloatingOnly(e.closesBreach, mll))
     return { cat: "Floating MLL (position closed)", verdict: "INFO", tab: "Floating MLL",
              reasons: [`This closed the position after the floating MLL breach at ${fmtCT(e.closesBreach.event.liq.timestamp)} CT. Use the breach row for the macro.`, ...extra] };
   if (!t.length && !e.alertText) return { cat: "Unknown", verdict: "REVIEW", reasons: ["No auto-liq alert found for this liquidation.", ...extra] };
@@ -1302,7 +1353,7 @@ function renderFmllMacro(b, mll, variant) {
 
 function showFmll(r) {
   const b = r.breaches.find(x => x.floating) || r.breaches[0];
-  const closedAlso = !!r.mll.valid;   // final closed balance breached as well → the regular Trailing MLL macro applies
+  const closedAlso = !!(b && b.floating && !fmllFloatingOnly(b, r.mll));   // closed balance breached the level too → the regular Trailing MLL macro applies
   const floatingCase = b && b.floating && !closedAlso;
   const [cls, text] = !b ? ["good", "No trailing-drawdown breach with a recorded MLL level found"]
     : floatingCase && b.spike && !b.spikeConfirmed ? ["warn", "Floating MLL breach, but check for a price spike first"]
@@ -1334,7 +1385,7 @@ function showFmll(r) {
     const high = fmllHigh(b, r.mll);
     if (high != null) rows.push(["Highest balance at breach (MLL level + limit)", "$" + money(high)]);
     if (r.mll.threshold != null) rows.push(["Starting balance (account size)", "$" + money(r.mll.threshold)]);
-    if (high != null && r.mll.threshold != null) rows.push(["Account went into profit before the breach?", fmllInProfit(b, r.mll) ? "Yes → detailed macro" : "No → short macro"]);
+    if (high != null && r.mll.threshold != null) rows.push(["Account went into profit before the breach?", fmllLocked(b, r.mll) ? "Yes, MLL locked at initial + $100 → locked macro" : fmllInProfit(b, r.mll) ? "Yes → detailed macro" : "No → short macro"]);
     if (b.priorBalance != null) rows.push(["Balance just before the trade (previous balance − this trade's commission)", "$" + money(b.priorBalance)]);
     if (!r.mll.error) rows.push([`Final closed balance (as of ${r.mll.cashDate})`, "$" + money(r.mll.cash)]);
     $("f-table").innerHTML = rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td class=n><b>${esc(v)}</b></td></tr>`).join("");
