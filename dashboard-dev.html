@@ -954,31 +954,44 @@ function buildFmllMacroDetailed(b, mll, ticket = "") {
     `the account status is valid.`;
 }
 
-// Locked version: the MLL level no longer trails (locked at the initial balance + $100). Follows the reply the team sends
-// for these accounts: states the locked level, the balance before the trade, the entry time and the floating loss time.
+// Locked version: the MLL level no longer trails (locked at the initial balance + $100). Rules, from the replies the team sent:
+//  - states the highest recorded balance (with its date) when known, then the balance just before the trade
+//  - up to 3 distinct entry times: exact times; more than that: the date only ("running Sell trades for 13 contracts ... on 12/11/2026")
+//  - the floating loss time, with its date when the entry was given as a date only; final closed balance at the end
 function buildFmllMacroLocked(b, mll, ticket = "") {
   const p = b.pos, ent = b.entries || [], Side = p.liquidatedNetPos > 0 ? "Buy" : "Sell", qty = Math.abs(p.liquidatedNetPos);
   const lvl = "$" + money(b.alert.level);
   const prior = b.priorBalance == null ? "[balance before the trade]" : "$" + money(b.priorBalance);
-  const closed = { profit: " with a profit", smaller: " with a smaller realized loss" }[fmllClosed(b)] || "";
+  const closed = { profit: " with a profit", smaller: " with a slightly smaller realized loss" }[fmllClosed(b)] || "";
+  const final = mll.error ? "[final closed balance]" : "$" + money(mll.cash);
   const uniq = [...new Set(ent.map(f => fmtCT(f.ts)))], multi = uniq.length > 1;
   const joinAmp = a => a.length <= 1 ? (a[0] || "[trade time]") : a.slice(0, -1).join(", ") + " & " + a[a.length - 1];
   const days = [...new Set(uniq.map(t => t.slice(0, 10)))];
-  const when = days.length === 1 ? `on ${days[0]} at ${joinAmp(uniq.map(t => t.slice(11)))}` : `at ${joinAmp(uniq)}`;
-  const trade = multi ? `${Side} trades for ${qty} contracts` : `a ${Side} trade for ${qty} contract${qty === 1 ? "" : "s"}`;
-  const lossAt = fmtCT(b.event.liq.timestamp).slice(11).replace(/^0/, "");
+  const dateOnly = uniq.length > 3;
+  const when = dateOnly ? `on ${joinAmp(days)}`
+    : days.length === 1 ? `on ${days[0]} at ${joinAmp(uniq.map(t => t.slice(11)))} CT` : `at ${joinAmp(uniq)} CT`;
+  const trade = dateOnly ? `running ${Side} trades for ${qty} contracts`
+    : multi ? `${Side} trades for ${qty} contracts` : `a ${Side} trade for ${qty} contract${qty === 1 ? "" : "s"}`;
+  const lossTs = fmtCT(b.event.liq.timestamp);
+  const lossAt = lossTs.slice(11).replace(/^0/, "") + " CT" + (dateOnly ? ` on ${lossTs.slice(0, 10)}` : "");
+  const hasHigh = !mll.error && mll.high != null;
+  const highDate = mll.highDate ? ` on ${String(mll.highDate).replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$2/$3/$1")}` : "";
+  const limitPara = hasHigh
+    ? `In a trailing drawdown system, your Maximum Loss Limit threshold is calculated dynamically from your highest recorded ` +
+      `balance or equity. For your account, the highest recorded balance reached $${money(mll.high)}${highDate}, which set your ` +
+      `strict Maximum Loss Limit threshold at the initial balance+100 (${lvl}).`
+    : `Kindly note that the maximum loss limit locks at the initial balance + $100 (${lvl}).`;
   return ticketOpener(ticket) + `After a thorough investigation of your account and a review of the backend logs, we can confirm that the breach was ` +
     `triggered by the unrealized floating PnL on your last ${Side} trade${multi ? "s" : ""} on ${p.contract}, rather than your final closed balance. ` +
     `Our automated risk management system continuously monitors accounts based on live floating equity, meaning risk limits ` +
     `apply while trades are active and fluctuating in the live market.\n\n` +
-    `Kindly note that the maximum loss limit locks at the initial balance + $100 (${lvl}). ` +
-    `Just prior to your ${Side.toLowerCase()} trade${multi ? "s" : ""} on ${p.contract}, your account balance was resting at ${prior}.\n\n` +
-    `The breach occurred when you placed ${trade} on ${p.contract} ${when} CT. While the position was open, the market moved ` +
-    `against you, and your unrealized floating PnL reached a loss of ($${money(b.alert.openPL)}) at ${lossAt} CT. This specific floating ` +
-    `drawdown caused your live equity to dip directly below your trailing max limit threshold of ${lvl}.\n\n` +
-    `Although the position was later closed${closed}, the hard breach had already mathematically occurred the exact millisecond your live ` +
-    `floating equity violated the risk parameters. Because the system correctly acted upon a valid live floating equity calculation, ` +
-    `the account status is valid.`;
+    `${limitPara} Just prior to your ${Side.toLowerCase()} trade${multi ? "s" : ""} on ${p.contract}, your account balance was resting at ${prior}.\n\n` +
+    `The breach occurred when you ${dateOnly ? "had" : "placed"} ${trade} on ${p.contract} ${when}. While the position was open, the market moved ` +
+    `against you, and your unrealized floating PnL reached a loss of ($${money(b.alert.openPL)}) at ${lossAt}. This specific floating ` +
+    `drawdown caused your live equity to dip directly below your trailing limit threshold of ${lvl}.\n\n` +
+    `Although the position was later closed${closed}, leaving your account with a final closed balance of ${final}, the hard breach had ` +
+    `already mathematically occurred the exact millisecond your live floating equity violated the risk parameters. Because the system ` +
+    `correctly acted upon a valid live floating equity calculation, the account status is valid.`;
 }
 
 // ================= Auto-detect =================
