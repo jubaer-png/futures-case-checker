@@ -11,7 +11,15 @@ to the firm-wide fills when the data has no row for that product and trade date.
   (e.g. `python -m http.server` in this folder) or the check silently uses the fills fallback.
 - The Details table says which source was used ("exchange-wide" or "firm-wide ... fallback").
 
-## Refreshing the file
+## Easiest way to host it: `python serve.py`
+One command serves the dashboard and keeps `volume_data/volume.json` fresh in the background (at startup, then every 6 hours;
+`--hours N` to change, `--no-refresh` to only serve, `--host 0.0.0.0 --port 8080` to share on a network, default is this computer only).
+If a refresh fails it logs it, keeps the previous file and keeps serving; the page then uses the fills for missing dates.
+Setup on the host (Windows/Mac/Linux): Python 3.9+, `pip install playwright tzdata`, `playwright install chromium`, and a Tradovate
+demo login as env vars `TRADOVATE_USER` / `TRADOVATE_PASS` or a `tradovate_credentials.json` next to `serve.py`
+(copy `tradovate_credentials.example.json`; the real file is gitignored and never served). Do not commit the login.
+
+## Refreshing by hand instead
 Anyone with a free Tradovate demo login can do it, on Mac, Windows or Linux:
 
     pip install playwright tzdata

@@ -74,8 +74,10 @@ def write_json(data):
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     lines = [f'  {json.dumps(s)}: {json.dumps(dict(sorted(d.items())))}' for s, d in sorted(data["volume"].items())]
     head = f'{{\n "source": "tradovate-daily-bars",\n "asOf": {json.dumps(data["asOf"])},\n "volume": {{\n'
-    with open(OUT, "w", encoding="utf-8", newline="\n") as f:
+    tmp = OUT + ".tmp"      # write then swap, so a page loading the file never sees a half-written one
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(head + ",\n".join(lines) + "\n }\n}\n")
+    os.replace(tmp, OUT)
 
 
 def main():

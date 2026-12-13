@@ -21,11 +21,14 @@ VIEW = {"width": 1600, "height": 950}
 
 
 def load_cred():
-    """TRADOVATE_USER + TRADOVATE_PASS env vars, else the JSON file at TRADOVATE_CRED (default ~/.tradovate/test_account.json)."""
+    """TRADOVATE_USER + TRADOVATE_PASS env vars, else the JSON file at TRADOVATE_CRED, else <repo>/tradovate_credentials.json
+    (gitignored), else ~/.tradovate/test_account.json."""
     u, pw = os.environ.get("TRADOVATE_USER"), os.environ.get("TRADOVATE_PASS")
     if u and pw:
         return {"username": u, "password": pw}
-    return json.load(open(os.environ.get("TRADOVATE_CRED") or CRED))
+    local = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tradovate_credentials.json")
+    path = os.environ.get("TRADOVATE_CRED") or (local if os.path.exists(local) else CRED)
+    return json.load(open(path))
 
 
 def login(pg):
