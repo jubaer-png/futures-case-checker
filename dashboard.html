@@ -206,7 +206,6 @@ section.running{filter:blur(5px);opacity:.25;pointer-events:none}
       <p class="verdict" id="m-verdict"></p>
       <div id="m-headline"></div>
       <table id="m-table"></table>
-      <p class="note">Screenshot this card to attach to the reply.</p>
     </div>
     <div class="card" id="m-macroCard">
       <label for="m-macro">Macro</label>
@@ -966,7 +965,7 @@ function buildFmllMacroDetailed(b, mll, ticket = "") {
 //  - the floating loss time, with its date when the entry was given as a date only; final closed balance at the end
 function buildFmllMacroLocked(b, mll, ticket = "") {
   const p = b.pos, ent = b.entries || [], Side = p.liquidatedNetPos > 0 ? "Buy" : "Sell", qty = Math.abs(p.liquidatedNetPos);
-  const lvl = "$" + money(b.alert.level);
+  const lvl = "$" + money(lockedShown(b.alert.level));
   const prior = b.priorBalance == null ? "[balance before the trade]" : "$" + money(b.priorBalance);
   const closed = { profit: " with a profit", smaller: " with a slightly smaller realized loss" }[fmllClosed(b)] || "";
   const final = mll.error ? "[final closed balance]" : "$" + money(mll.cash);
@@ -1008,6 +1007,10 @@ const TRIGGER_LABEL = { trailingDrawdown: "Trailing max loss", dailyLoss: "Daily
   dailyProfit: "Daily profit limit", weeklyProfit: "Weekly profit limit", marginPercent: "Margin" };
 
 // Use the level the system itself enforced (from the trailing-drawdown alert) when there is one
+// A locked MLL is worded as "initial balance + $100" (the FAQ rule). The level stored/enforced can be the initial balance itself,
+// so the figure shown is the +$100 form: 50,000 -> 50,100; 50,100 stays.
+const lockedShown = lv => Math.round(lv) % 1000 === 100 ? lv : lv + 100;
+
 function mllForAlert(mll, e) {
   const L = e && e.fm && e.fm.alert ? e.fm.alert.level : null;
   if (!mll || mll.error || L == null) return mll;
@@ -1140,9 +1143,8 @@ function buildMllMacro(r, ticket) {
   if (r.level == null) {
     body = `${high}, and the current balance is $${money(r.cash)}; the difference exceeds the maximum loss limit according to the account size.`;
   } else if (r.locked) {
-    // Locked at the cap: "initial balance + $100" when the level ends in 100 (e.g. $50,100), otherwise the initial balance (e.g. $50,000)
-    const plus = Math.round(r.level) % 1000 === 100;
-    body = `${high}, so the maximum loss limit trailed up and locked at ${plus ? "the initial balance + $100" : "the initial balance"} ($${money(r.level)}). ` +
+    // Locked: the profit lifted the MLL up to the cap, where it stops: initial balance + $100
+    body = `${high}, so the maximum loss limit trailed up and locked at the initial balance + $100 ($${money(lockedShown(r.level))}). ` +
       `Your current account balance is $${money(r.cash)}; therefore, the account was breached by falling to or below the maximum loss limit.`;
   } else {
     body = `${high}, which set your maximum loss limit level at $${money(r.level)} (the highest balance minus the $${money(r.limit)} maximum loss limit). ` +
