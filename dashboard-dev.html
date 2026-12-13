@@ -608,11 +608,14 @@ async function mllCheck(auth, name, onStep = () => {}, excludeDate = null) {
   // The MLL trails at (highest EOD balance - limit) until that reaches the account's cap (initial balance, or initial + $100
   // per the model), then it locks there. Verified against the enforced level in auto-liquidation alerts: the stored cap is what the system used.
   const cap = v.trailingMaxDrawdownLimit != null ? cents(v.trailingMaxDrawdownLimit) : null;
-  const trail = cents(high - limit);
+  // Starting balance = the cap without its +$100 (25,100 -> 25,000). Before the account gains, the level is start - limit, not highest - limit.
+  const start = cap != null ? (Math.round(cap) % 1000 === 100 ? cap - 100 : cap) : null;
+  const noProfit = start != null && high <= start;
+  const trail = cents(Math.max(high, start ?? high) - limit);
   const locked = cap != null && (limit === 0 || trail >= cap);
   const level = locked ? cap : trail;
   return { acct, high, cash, cashDate: v.cashDate, highDate: v.highDate, limit, diff, mode: v.trailingMaxDrawdownMode,
-           threshold: v.trailingMaxDrawdownLimit, cap, trail, level, locked, valid: cash <= level };
+           threshold: v.trailingMaxDrawdownLimit, cap, start, noProfit, trail, level, locked, valid: cash <= level };
 }
 
 // ================= Non-tradable period =================
@@ -1014,7 +1017,7 @@ const lockedShown = lv => Math.round(lv) % 1000 === 100 ? lv : lv + 100;
 function mllForAlert(mll, e) {
   const L = e && e.fm && e.fm.alert ? e.fm.alert.level : null;
   if (!mll || mll.error || L == null) return mll;
-  return { ...mll, level: L, locked: Math.abs(L - mll.trail) > 1, valid: mll.cash <= L };
+  return { ...mll, level: L, locked: mll.cap != null && Math.abs(L - mll.cap) < 1.01, valid: mll.cash <= L };
 }
 
 function classify(e, mll, pending) {
@@ -1046,6 +1049,7 @@ function classify(e, mll, pending) {
     const m = mllForAlert(mll, e);
     const r = [m.locked
       ? `Trigger: trailing drawdown. The MLL had locked at $${money(m.level)}; current balance $${money(m.cash)}.`
+      : m.noProfit ? `Trigger: trailing drawdown. Never above the starting balance $${money(m.start)}: starting balance − limit $${money(m.limit)} = MLL level $${money(m.level)}; current balance $${money(m.cash)}.`
       : `Trigger: trailing drawdown. Highest balance $${money(m.high)} − limit $${money(m.limit)} = MLL level $${money(m.level)}; current balance $${money(m.cash)}.`];
     return m.valid ? { cat: "Trailing MLL", verdict: "MATCH", macro: "mll", tab: "Trailing MLL", reasons: [...r, ...extra] }
       : { cat: "Trailing MLL", verdict: "REVIEW", tab: "Trailing MLL", reasons: [...r, "The balance is above the MLL level with today's balances: check manually.", ...extra] };
@@ -1142,6 +1146,9 @@ function buildMllMacro(r, ticket) {
   let body;
   if (r.level == null) {
     body = `${high}, and the current balance is $${money(r.cash)}; the difference exceeds the maximum loss limit according to the account size.`;
+  } else if (r.noProfit && !r.locked) {
+    body = `Your account started at $${money(r.start)} and the balance never rose above it, so the maximum loss limit stayed at the initial balance minus the $${money(r.limit)} maximum loss limit ($${money(r.level)}). ` +
+      `Your current account balance is $${money(r.cash)}; therefore, the account was breached by falling to or below the maximum loss limit.`;
   } else if (r.locked) {
     // Locked: the profit lifted the MLL up to the cap, where it stops: initial balance + $100
     body = `${high}, so the maximum loss limit trailed up and locked at the initial balance + $100 ($${money(lockedShown(r.level))}). ` +
@@ -1521,10 +1528,11 @@ function showMll(r, ticket) {
     [`Highest recorded EOD balance (maxNetLiq)${r.highDate ? " on " + r.highDate.replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$2/$3/$1") : ""}`, "$" + money(r.high)],
     [`Current balance (as of ${r.cashDate})`, "$" + money(r.cash)],
     ["Maximum loss limit (trailingMaxDrawdown)", "$" + money(r.limit)],
-    ["Highest balance − limit", "$" + money(r.trail)],
+    ["Starting balance (cap without the +$100)", r.start != null ? "$" + money(r.start) : "unknown"],
+    ["Higher of highest/starting balance − limit", "$" + money(r.trail)],
     ["Cap (trailingMaxDrawdownLimit)", r.cap != null ? "$" + money(r.cap) : "not set"],
     ["MLL locked at the cap?", r.locked ? "Yes" : "No"],
-    ["MLL level (lower of highest − limit and the cap)", "$" + money(r.level)],
+    ["MLL level (lower of that and the cap)", "$" + money(r.level)],
     ["Current balance ≤ MLL level?", r.valid ? "Yes" : "No"],
   ].map(([k, v]) => `<tr><td>${esc(k)}</td><td class=n><b>${esc(v)}</b></td></tr>`).join("");
   $("m-macroCard").classList.toggle("hidden", !r.valid);
