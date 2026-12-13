@@ -606,8 +606,14 @@ async function mllCheck(auth, name, onStep = () => {}, excludeDate = null) {
   if (missing.length) throw new Error(`No ${missing.join(", ")} found for ${acct.name}. The account may be outside the data retention window.`);
   const high = cents(v.highAmount != null ? v.highAmount : v.maxNetLiq), cash = cents(v.cash), limit = cents(v.trailingMaxDrawdown);
   const diff = cents(high - cash);
+  // The MLL trails at (highest EOD balance - limit) until that reaches the account's cap (initial balance, or initial + $100
+  // per the model), then it locks there. Verified against the enforced level in auto-liquidation alerts: the stored cap is what the system used.
+  const cap = v.trailingMaxDrawdownLimit != null ? cents(v.trailingMaxDrawdownLimit) : null;
+  const trail = cents(high - limit);
+  const locked = cap != null && (limit === 0 || trail >= cap);
+  const level = locked ? cap : trail;
   return { acct, high, cash, cashDate: v.cashDate, highDate: v.highDate, limit, diff, mode: v.trailingMaxDrawdownMode,
-           threshold: v.trailingMaxDrawdownLimit, valid: diff >= limit };
+           threshold: v.trailingMaxDrawdownLimit, cap, trail, level, locked, valid: cash <= level };
 }
 
 // ================= Non-tradable period =================
@@ -1001,6 +1007,13 @@ function buildFmllMacroLocked(b, mll, ticket = "") {
 const TRIGGER_LABEL = { trailingDrawdown: "Trailing max loss", dailyLoss: "Daily loss limit", weeklyLoss: "Weekly loss limit",
   dailyProfit: "Daily profit limit", weeklyProfit: "Weekly profit limit", marginPercent: "Margin" };
 
+// Use the level the system itself enforced (from the trailing-drawdown alert) when there is one
+function mllForAlert(mll, e) {
+  const L = e && e.fm && e.fm.alert ? e.fm.alert.level : null;
+  if (!mll || mll.error || L == null) return mll;
+  return { ...mll, level: L, locked: Math.abs(L - mll.trail) > 1, valid: mll.cash <= L };
+}
+
 function classify(e, mll, pending) {
   const t = e.triggers, userSet = /permissioned user/.test(e.alertText || "");
   if (e.ntp.verdict === "NTP MATCH")
@@ -1027,9 +1040,12 @@ function classify(e, mll, pending) {
   }
   if (t.includes("trailingDrawdown")) {
     if (mll.error) return { cat: "Trailing MLL", verdict: "REVIEW", tab: "Trailing MLL", reasons: [mll.error, ...extra] };
-    const r = [`Trigger: trailing drawdown. Highest balance $${money(mll.high)} − current balance $${money(mll.cash)} = $${money(mll.diff)} vs limit $${money(mll.limit)}.`];
-    return mll.valid ? { cat: "Trailing MLL", verdict: "MATCH", macro: "mll", tab: "Trailing MLL", reasons: [...r, ...extra] }
-      : { cat: "Trailing MLL", verdict: "REVIEW", tab: "Trailing MLL", reasons: [...r, "The difference is below the limit with today's balances: check manually.", ...extra] };
+    const m = mllForAlert(mll, e);
+    const r = [m.locked
+      ? `Trigger: trailing drawdown. The MLL had locked at $${money(m.level)}; current balance $${money(m.cash)}.`
+      : `Trigger: trailing drawdown. Highest balance $${money(m.high)} − limit $${money(m.limit)} = MLL level $${money(m.level)}; current balance $${money(m.cash)}.`];
+    return m.valid ? { cat: "Trailing MLL", verdict: "MATCH", macro: "mll", tab: "Trailing MLL", reasons: [...r, ...extra] }
+      : { cat: "Trailing MLL", verdict: "REVIEW", tab: "Trailing MLL", reasons: [...r, "The balance is above the MLL level with today's balances: check manually.", ...extra] };
   }
   if (e.ntp.verdict === "REVIEW") return { cat: "Non-tradable period?", verdict: "REVIEW", tab: "Non-tradable period", reasons: [...e.ntp.reasons, ...extra] };
   if (fmllFloatingOnly(e.closesBreach, mll))
@@ -1110,7 +1126,7 @@ function detectFocus(events) {
 function detectMacro(e, mll, ticket, variant) {
   if (e.c.macro === "illiquid") return { plain: e.ill.macro, text: FAQ_TEXT, url: FAQ_URL };
   if (e.c.macro === "ntp") return { plain: buildNtpMacro(ticket), text: NTP_FAQ_TEXT, url: NTP_FAQ_URL };
-  if (e.c.macro === "mll") return { plain: buildMllMacro(mll, ticket), text: MLL_FAQ_TEXT, url: MLL_FAQ_URL };
+  if (e.c.macro === "mll") return { plain: buildMllMacro(mllForAlert(mll, e), ticket), text: MLL_FAQ_TEXT, url: MLL_FAQ_URL };
   if (e.c.macro === "fmll" && e.fm.pos && e.fm.entries)
     return { plain: buildFmllMacro(e.fm, mll, variant || fmllDefaultVariant(e.fm, mll), ticket), text: MLL_FAQ_TEXT, url: MLL_FAQ_URL };
   return null;
@@ -1119,11 +1135,23 @@ function detectMacro(e, mll, ticket, variant) {
 function buildMllMacro(r, ticket) {
   const t = ticket ? ` ${ticket}` : "";
   const highDateTxt = r.highDate ? ` on ${r.highDate.replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$2/$3/$1")}` : "";
+  const high = `Your recorded highest EOD balance was $${money(r.high)}${highDateTxt}`;
+  let body;
+  if (r.level == null) {
+    body = `${high}, and the current balance is $${money(r.cash)}; the difference exceeds the maximum loss limit according to the account size.`;
+  } else if (r.locked) {
+    // Locked at the cap: "initial balance + $100" when the level ends in 100 (e.g. $50,100), otherwise the initial balance (e.g. $50,000)
+    const plus = Math.round(r.level) % 1000 === 100;
+    body = `${high}, so the maximum loss limit trailed up and locked at ${plus ? "the initial balance + $100" : "the initial balance"} ($${money(r.level)}). ` +
+      `Your current account balance is $${money(r.cash)}; therefore, the account was breached by falling to or below the maximum loss limit.`;
+  } else {
+    body = `${high}, which set your maximum loss limit level at $${money(r.level)} (the highest balance minus the $${money(r.limit)} maximum loss limit). ` +
+      `Your current account balance is $${money(r.cash)}; therefore, the account was breached by falling to or below the maximum loss limit.`;
+  }
   return `Following up on your recent ticket${t} regarding the issue, we have reviewed it and are here to assist you further.\n\n` +
     `Based on the report from your account ${r.acct.name}, your overall recorded loss exceeded the trailing maximum loss limit, ` +
     `which led to the liquidation. Kindly note that in the trailing drawdown system, the loss limit is counted from the highest ` +
-    `recorded balance/equity. Your recorded highest EOD balance was $${money(r.high)}${highDateTxt}, and the current balance is $${money(r.cash)}; ` +
-    `the difference exceeds the maximum loss limit according to the account size.\n\n` +
+    `recorded balance/equity. ${body}\n\n` +
     `I’ve attached a screenshot reflecting this for your reference.\n\n` +
     `For further clarification, please go through this FAQ: ${MLL_FAQ_TEXT} (${MLL_FAQ_URL})`;
 }
@@ -1491,9 +1519,12 @@ function showMll(r, ticket) {
   $("m-table").innerHTML = [
     [`Highest recorded EOD balance (maxNetLiq)${r.highDate ? " on " + r.highDate.replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$2/$3/$1") : ""}`, "$" + money(r.high)],
     [`Current balance (as of ${r.cashDate})`, "$" + money(r.cash)],
-    ["Difference", "$" + money(r.diff)],
     ["Maximum loss limit (trailingMaxDrawdown)", "$" + money(r.limit)],
-    ["Difference ≥ limit?", r.valid ? "Yes" : "No"],
+    ["Highest balance − limit", "$" + money(r.trail)],
+    ["Cap (trailingMaxDrawdownLimit)", r.cap != null ? "$" + money(r.cap) : "not set"],
+    ["MLL locked at the cap?", r.locked ? "Yes" : "No"],
+    ["MLL level (lower of highest − limit and the cap)", "$" + money(r.level)],
+    ["Current balance ≤ MLL level?", r.valid ? "Yes" : "No"],
   ].map(([k, v]) => `<tr><td>${esc(k)}</td><td class=n><b>${esc(v)}</b></td></tr>`).join("");
   $("m-macroCard").classList.toggle("hidden", !r.valid);
   const plain = buildMllMacro(r, ticket);
