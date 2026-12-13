@@ -20,8 +20,19 @@ CT = ZoneInfo("America/Chicago")
 VIEW = {"width": 1600, "height": 950}
 
 
+def load_cred():
+    """TRADOVATE_USER + TRADOVATE_PASS env vars, else the JSON file at TRADOVATE_CRED, else <repo>/tradovate_credentials.json
+    (gitignored), else ~/.tradovate/test_account.json."""
+    u, pw = os.environ.get("TRADOVATE_USER"), os.environ.get("TRADOVATE_PASS")
+    if u and pw:
+        return {"username": u, "password": pw}
+    local = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tradovate_credentials.json")
+    path = os.environ.get("TRADOVATE_CRED") or (local if os.path.exists(local) else CRED)
+    return json.load(open(path))
+
+
 def login(pg):
-    cred = json.load(open(CRED))
+    cred = load_cred()
     pg.goto("https://trader.tradovate.com/welcome", wait_until="domcontentloaded", timeout=60000)
     pg.wait_for_selector("input[type=password]", timeout=30000)
     try:

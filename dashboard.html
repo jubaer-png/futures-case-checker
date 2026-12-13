@@ -266,6 +266,25 @@ const D = "`airy-passkey-867.ep_FundedNext";
 const T = name => `${D}.${name}\``;
 const MAX_SHARE = 0.15, MIN_GAP_TICKS = 20, MIN_PRODUCT_QTY = 500;
 const MAX_STALE_TICKS = 10;  // exit within 10 ticks of the last price = real market move
+// Exchange-wide daily volume per contract month: a snapshot committed in this repo (volume_data/volume.json), refreshed by
+// tools/update_volume.py. Firm-wide fills lag the real market around a contract roll, so this decides the active month when it
+// has the day; otherwise the check falls back to the firm-wide fills. Override the location with ?volume=<url>.
+const VOLUME_URL = (typeof location !== "undefined" && new URLSearchParams(location.search).get("volume")) || "volume_data/volume.json";
+let EXCHANGE_VOL = null, exchangeVolPromise = null;
+function loadExchangeVolume() {
+  if (!exchangeVolPromise) exchangeVolPromise = fetch(VOLUME_URL, { cache: "no-store" })
+    .then(r => r.ok ? r.json() : null)
+    .then(j => { EXCHANGE_VOL = j && j.volume ? j : null; if (!EXCHANGE_VOL) exchangeVolPromise = null; return EXCHANGE_VOL; })
+    .catch(() => { exchangeVolPromise = null; return null; });
+  return exchangeVolPromise;
+}
+// {contract: qty} for every month of the product that traded on the trade date, or null when the snapshot lacks that day
+function exchangeVolFor(product, td) {
+  if (!EXCHANGE_VOL || !product) return null;
+  const re = new RegExp("^" + product + "[FGHJKMNQUVXZ]\\d$"), vol = {};
+  for (const [sym, days] of Object.entries(EXCHANGE_VOL.volume)) if (re.test(sym) && days[td] > 0) vol[sym] = days[td];
+  return Object.keys(vol).length ? vol : null;
+}
 const MAX_LIQS = 20;         // liquidations checked per account (most recent)
 const FAQ_TEXT = "Instrument/Symbol’s Monthly Availability FAQ";
 const FAQ_URL = "https://helpfutures.fundednext.com/en/articles/14254366-what-are-the-symbols-instruments-monthly-availability-for-futures-trading";
@@ -484,6 +503,10 @@ function analyze(liq, rows) {
     ? (r.tradeDate === undefined || r.tradeDate === td) && (r.productId == null || r.productId === liq.productId)
     : (r.contractId == null || r.contractId === liq.contractId));
   rows.filter(r => r.kind === "vol").forEach(r => vol[r.contract] = r.qty);
+  const xvol = exchangeVolFor(liq.product, td);
+  const volSource = xvol ? "exchange" : "fills";
+  if (xvol) { Object.keys(vol).forEach(k => delete vol[k]); Object.assign(vol, xvol); }
+  const scope = xvol ? "exchange-wide" : "firm-wide";
   const total = Object.values(vol).reduce((a, b) => a + b, 0);
   const traded = liq.contract;
   const share = total ? (vol[traded] || 0) / total : 0;
@@ -499,7 +522,7 @@ function analyze(liq, rows) {
   let verdict; const reasons = [];
   if (total < MIN_PRODUCT_QTY) {
     verdict = "REVIEW";
-    reasons.push(`Only ${total.toLocaleString()} ${liq.product} contracts traded firm-wide on ${td}: too little volume to tell the active month.`);
+    reasons.push(`Only ${total.toLocaleString()} ${liq.product} contracts traded ${scope} on ${td}: too little volume to tell the active month.`);
   } else if (traded === active || share >= 0.5) {
     reasons.push(`${traded} was the active month (${pct(share, 1)} of ${liq.product} volume on ${td}).`);
     if (staleTicks != null && staleTicks > MAX_STALE_TICKS) {
@@ -521,7 +544,7 @@ function analyze(liq, rows) {
   }
   if (!ok) reasons.push("Entry fills did not add up to the liquidated position: check the fill times in the macro.");
 
-  const res = { verdict, reasons, td, traded, active, share, vol, total, loss, gapTicks, realLoss, staleTicks, fills };
+  const res = { verdict, reasons, volSource, td, traded, active, share, vol, total, loss, gapTicks, realLoss, staleTicks, fills };
   res.macro = buildMacro(liq, res);
   return res;
 }
@@ -563,7 +586,7 @@ async function runCheck(auth, name, onStep = () => {}) {
   if (!acct) throw new Error(`No demo, live or archived account named ${name}.`);
   if (!liqs.length) return { acct, events: [] };
   onStep(`Checking fills and contract volume for ${liqs.length} liquidation(s) (about 45 seconds)…`);
-  const rows = flattenFills(await bq(auth, fillsSql(acct.side), fillsParams(acct, liqs)));
+  const [rows] = await Promise.all([bq(auth, fillsSql(acct.side), fillsParams(acct, liqs)).then(flattenFills), loadExchangeVolume()]);
   return { acct, events: liqs.map(liq => ({ liq, res: analyze(liq, rows) })) };
 }
 
@@ -1111,6 +1134,7 @@ async function detectCheck(auth, name, onUpdate = () => {}) {
     cands.length
       ? bq(auth, fillsSql(lk.acct.side), fillsParams(lk.acct, scanLiqs)).then(flattenFills)
       : bq(auth, fmllFillsSql(lk.acct.side), fmllFillsParams(lk.acct, scanLiqs)).then(flattenFmllFills),
+    loadExchangeVolume(),
   ]);
   cands.forEach(e => e.ill = analyze(e.liq, rows));
   fmNeed.forEach(b => fmllEnrich(b, rows));
@@ -1642,12 +1666,13 @@ function showEvent(events, i) {
 
   $("kv").innerHTML = [
     ["Traded month share", (r.share * 100).toFixed(2) + "%"],
+    ["Volume source", r.volSource === "exchange" ? "exchange (Tradovate)" : "fills (fallback)"],
     ["Loss at last price", "$" + money(r.loss)],
     ["Loss at actual exit", r.realLoss == null ? "—" : "$" + money(r.realLoss)],
     ["Price gap", Math.round(r.gapTicks).toLocaleString() + " ticks"],
   ].map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("");
   const tot = r.total || 1;
-  $("volTable").innerHTML = `<tr><th>Contract · firm-wide volume on ${esc(r.td)}</th><th class=n>Qty</th><th class=n>Share</th></tr>` +
+  $("volTable").innerHTML = `<tr><th>Contract · ${r.volSource === "exchange" ? "exchange-wide volume (Tradovate market data)" : "firm-wide volume (FundedNext fills, fallback)"} on ${esc(r.td)}</th><th class=n>Qty</th><th class=n>Share</th></tr>` +
     Object.entries(r.vol).sort((a, b) => b[1] - a[1]).map(([c, q]) =>
       `<tr${c === r.traded ? " class=hl" : ""}><td>${esc(c)}</td><td class=n>${q.toLocaleString()}</td><td class=n>${(q / tot * 100).toFixed(2)}%</td></tr>`).join("");
   $("fillTable").innerHTML = `<tr><th>Entry fill (CT)</th><th>Action</th><th class=n>Qty</th><th class=n>Price</th></tr>` +
