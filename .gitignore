@@ -12,3 +12,5 @@ __pycache__/
 tradovate_chart_status.json
 tradovate_chart_request_*.json
 chart_shot/__pycache__/
+tradovate_credentials*.json
+test_account.json
